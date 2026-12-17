@@ -93,6 +93,18 @@ class PaymentController extends Controller
             ];
         }
 
+        $itemsSum = round(array_sum(array_column($items, 'price')), 2);
+        $diff = round((float) $totalFormatted - $itemsSum, 2);
+
+        if ($diff !== 0.0) {
+            $lastIndex = count($items) - 1;
+            $adjusted = round($items[$lastIndex]['price'] + $diff, 2);
+
+            if ($adjusted > 0) {
+                $items[$lastIndex]['price'] = $adjusted;
+            }
+        }
+
         $payload = [
             'cc_holder_name'      => $validated['cc_holder_name'],
             'cc_no'               => preg_replace('/\D+/', '', $validated['cc_no']),
