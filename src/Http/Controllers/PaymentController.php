@@ -151,12 +151,17 @@ class PaymentController extends Controller
             $response = Http::withHeaders([
                 'Content-Type' => 'application/json',
             ])
+                ->withoutRedirecting()
                 ->timeout(30)
                 ->post($this->halkode->getPaymentUrl().'/api/paySmart3D', $payload);
         } catch (\Throwable $e) {
             report($e);
 
             return redirect()->route('halkode.cancel');
+        }
+
+        if ($response->redirect() && ($location = $response->header('Location'))) {
+            return redirect()->away($location);
         }
 
         if ($response->failed()) {
