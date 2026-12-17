@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Webkul\Checkout\Facades\Cart;
+use Webkul\Checkout\Models\Cart as CartModel;
 use Webkul\Halkode\Payment\Halkode;
 use Webkul\Sales\Models\OrderPayment;
 use Webkul\Sales\Repositories\InvoiceRepository;
@@ -181,14 +182,26 @@ class PaymentController extends Controller
      */
     public function success(Request $request): RedirectResponse
     {
-        $pending = session('halkode_pending');
-        $invoiceId = $pending['invoice_id'] ?? session('invoice_id');
-        $returnedInvoiceId = $request->input('invoice_id');
+        $sessionPending = session('halkode_pending');
+        $sessionInvoiceId = $sessionPending['invoice_id'] ?? session('invoice_id');
+        $returnedInvoiceId = trim((string) $request->input('invoice_id', ''));
 
-        if (! $invoiceId || ($returnedInvoiceId && ! hash_equals((string) $invoiceId, (string) $returnedInvoiceId))) {
-            logger()->warning('Halkode success rejected: missing or mismatched invoice_id', [
-                'session_invoice_id'  => $invoiceId,
+        if ($sessionInvoiceId && $returnedInvoiceId !== '' && ! hash_equals((string) $sessionInvoiceId, $returnedInvoiceId)) {
+            logger()->warning('Halkode success rejected: mismatched invoice_id', [
+                'session_invoice_id'  => $sessionInvoiceId,
                 'returned_invoice_id' => $returnedInvoiceId,
+            ]);
+
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'Payment verification failed.');
+        }
+
+        $invoiceId = (string) ($sessionInvoiceId ?: $returnedInvoiceId);
+        $pending = is_array($sessionPending) ? $sessionPending : ($invoiceId !== '' ? Cache::get("halkode_pending_{$invoiceId}") : null);
+
+        if ($invoiceId === '' || ! is_array($pending) || empty($pending['cart_id'])) {
+            logger()->warning('Halkode success rejected: missing pending payment', [
+                'invoice_id' => $invoiceId,
             ]);
 
             return redirect()->route('shop.checkout.cart.index')
@@ -213,14 +226,22 @@ class PaymentController extends Controller
 
             $cart = Cart::getCart();
 
-            if (! $cart || ($pending && (int) $pending['cart_id'] !== (int) $cart->id)) {
+            if (! $cart || (int) $cart->id !== (int) $pending['cart_id']) {
+                $cart = CartModel::with([
+                    'items', 'items.children', 'items.product',
+                    'billing_address', 'shipping_address',
+                    'shipping_rates', 'payment', 'channel', 'customer',
+                ])->find($pending['cart_id']);
+            }
+
+            if (! $cart) {
                 return redirect()->route('shop.checkout.cart.index')
                     ->with('error', 'Active shopping cart not found.');
             }
 
             $expectedAmount = (float) ($pending['amount'] ?? $cart->grand_total);
 
-            if (! $this->verifyPaymentStatus((string) $invoiceId, $expectedAmount)) {
+            if (! $this->verifyPaymentStatus($invoiceId, $expectedAmount)) {
                 logger()->warning('Halkode server-side checkstatus verification failed', [
                     'invoice_id'      => $invoiceId,
                     'expected_amount' => $expectedAmount,
@@ -234,12 +255,13 @@ class PaymentController extends Controller
 
             $order = $this->orderRepository->create($data);
 
-            $this->savePaymentOrderId($order['id'], (string) $invoiceId, $pending['installments_number'] ?? session('installments_number'));
+            $this->savePaymentOrderId($order['id'], $invoiceId, $pending['installments_number'] ?? session('installments_number'));
 
             if ($order->canInvoice()) {
                 $this->invoiceRepository->create($this->prepareInvoiceData($order));
             }
 
+            $cart->update(['is_active' => false]);
             Cart::deActivateCart();
 
             Cache::put("halkode_completed_{$invoiceId}", $order->id, now()->addHours(2));
